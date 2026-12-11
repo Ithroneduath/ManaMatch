@@ -1,11 +1,11 @@
-# ManaMatch v2.7
+# ManaMatch v2.8 — security hardening
 
 ManaMatch is a self-updating daily **Magic: The Gathering** card guessing game designed for Netlify. It recreates the general idea of a card-attribute guessing game without copying EnchantWorldle's code or branding.
 
 ## Included game modes
 
 - **Daily** — one hidden card per calendar day, shared by all players using the same `DAILY_SECRET`.
-- **Practice** — unlimited random cards; the hidden card is stored in an encrypted, tamper-resistant session token rather than exposed to the browser.
+- **Practice** — unlimited random cards; the hidden card is stored in an encrypted, authenticated session token rather than exposed to the browser.
 - **Archive** — replay any daily puzzle back to the configured launch date.
 - **20 guesses** per puzzle.
 - Clues for **mana value, color identity, rarity, card type/supertype, subtype, and first printing**.
@@ -14,6 +14,19 @@ ManaMatch is a self-updating daily **Magic: The Gathering** card guessing game d
 - **Hover card previews** — after a guess, hover (or keyboard-focus) the card-name cell to see that guessed card’s Scryfall image.
 - Local daily stats, streaks, guess distribution, and spoiler-free share grids.
 - Responsive desktop/mobile interface.
+
+## Version 2.8 security update (December 2026)
+
+This release fixes an important game-integrity vulnerability in previous versions: the `/api/guess` handler previously accepted a caller-supplied `attempt` number and could reveal the answer simply because the request claimed to be attempt #20. Now every Daily, Archive, and Practice game starts with `POST /api/game/start`, and **only the encrypted/authenticated session state determines the number of accepted guesses**. The server rejects malformed/tampered/expired tokens and duplicate guesses, and reveals the hidden card only after a correct guess or 20 unique accepted guesses. `/api/practice/start` is retired.
+
+- `DAILY_SECRET` must be a non-placeholder secret of at least 32 bytes; the server refuses to serve game data without it. **Keep the existing secret unchanged** if it is already strong: changing it alters daily puzzles and invalidates active sessions.
+- Netlify's built-in function-level **100 requests per 60 seconds per IP/domain** rate limiting is configured in `netlify/functions/api.mjs`. Verify activation in the deploy log under post-processing; invalid Netlify rules may be logged but do not necessarily fail builds.
+- Adds a browser **Content Security Policy**, anti-clickjacking, HSTS, COOP, permissions, and safer caching headers in `netlify.toml`. The policy explicitly allows the current Google Fonts, jsDelivr Mana stylesheet, and Scryfall image hosts needed by ManaMatch.
+- Limits JSON request sizes to 8 KiB and enforces JSON content type on POST endpoints.
+- Upgrades the browser save-state namespace to `manamatch:v3`. **Unfinished v2.7 puzzles reset once** when this version is deployed; existing v2/v1 performance statistics are automatically migrated, and finished results can be replayed from Archive. This avoids accepting unauthenticated legacy guess histories.
+- Keeps your twice-weekly `17 7 * * 1,4` Scryfall build schedule rather than reverting to a daily credit-consuming refresh.
+
+**Scope and limitations:** This is a review and patched build of the latest project ZIP previously exchanged in this chat (v2.7), not an audited copy of your current GitHub repository or a live penetration test. Its stateless signed-session approach prevents the trivial “skip straight to guess 20” flaw, but an anonymous user can still start another session or replay/fork a prior valid token. Completely enforcing one game per real person would require accounts and server-side durable state. Likewise, archive answer stability still requires a persistent answer ledger if Scryfall's historical data changes. See `SECURITY-AUDIT.md`.
 
 ## Version 2 additions
 
@@ -86,7 +99,7 @@ The daily heading now reads **“Guess the Magic: The Gathering Card”**.
 
 The browser hides a set until its release date is valid for the puzzle being played. Therefore a newly released normal set will appear automatically after the next successful data-refresh build, assuming Scryfall has added eligible cards and set metadata for it **and the set introduces at least one mechanically new Oracle card**. A newly released all-reprint product will be omitted automatically. Promo, memorabilia/front-card, token, masters, masterpiece/bonus-sheet, Duel Deck, From the Vault, Vanguard, and other configured supplemental sets remain intentionally excluded.
 
-With the Build Hook configured in Step 5 below, the included scheduled function triggers this rebuild once per day. Without a Build Hook, new cards and set symbols still update whenever you manually deploy or push a code change.
+With the Build Hook configured in Step 5 below, the included scheduled function triggers this rebuild every Monday and Thursday (twice per week). Without a Build Hook, new cards and set symbols still update whenever you manually deploy or push a code change.
 
 ## Version 2.2 front-card/memorabilia cleanup
 
@@ -132,7 +145,13 @@ The repository includes only a tiny sample card fixture so the test suite works 
 
 ## Local development
 
-From the project directory:
+From the project directory, create a local `.env` file containing a **different** development secret (or configure `DAILY_SECRET` in Netlify Dev). For example:
+
+```bash
+openssl rand -hex 32
+```
+
+Save that value as `DAILY_SECRET` in `.env`, then run:
 
 ```bash
 npm run build
@@ -180,9 +199,9 @@ A good way to generate one locally is:
 openssl rand -hex 32
 ```
 
-**Do not change this after launch.** The secret determines daily answers and encrypts practice tokens. If you change it, historical daily answers will change.
+**Do not change this after launch.** The secret determines daily answers and encrypts all game-session tokens. If you change it, historical daily answers will change.
 
-The code has a development fallback so local/test builds can run before this is configured. The public interface no longer displays a development-secret warning, so make sure `DAILY_SECRET` is set before launch.
+For security, the API now fails closed with HTTP 503 if `DAILY_SECRET` is absent, is a recognized placeholder, or contains fewer than 32 bytes. There is no longer a usable production fallback. For local testing, put a separate 32+-character secret in a local `.env` file (never commit it).
 
 ### 4. Optional game settings
 
@@ -200,7 +219,7 @@ If you want different values, set them as Netlify environment variables before p
 
 ### 5. Turn on automatic Scryfall refreshes (Build Hook setup)
 
-The project includes `netlify/functions/refresh-data.mjs`, scheduled by `netlify.toml` for **07:17 UTC every day**. That time is intentionally after midnight in the U.S. Central time zone year-round.
+The project includes `netlify/functions/refresh-data.mjs`, scheduled by `netlify.toml` for **07:17 UTC every Monday and Thursday**. This preserves your credit-saving twice-weekly schedule (01:17 CST / 02:17 CDT).
 
 The scheduled function cannot directly rewrite files inside an already-published deploy, so it calls a Netlify **Build Hook**. That hook starts a normal production build, and the normal build downloads fresh Scryfall data and regenerates the card/set indexes.
 
@@ -208,9 +227,9 @@ The scheduled function cannot directly rewrite files inside an already-published
 
 1. Open your ManaMatch project in Netlify.
 2. Open **Project configuration**.
-3. Go to **Build & deploy → Continuous deployment → Build hooks**.
+3. Go to **Developer settings → Continuous deployment → Build hooks** (Netlify’s current navigation).
 4. Select **Add build hook**.
-5. For the name, enter something descriptive such as `Daily Scryfall Refresh`.
+5. For the name, enter something descriptive such as `Scryfall Refresh (Mon/Thu)`.
 6. Choose your **production branch** (normally `main` or `master`). Netlify only lists branches that have already been deployed at least once, so if your branch is missing, complete one normal deploy first and return to this screen.
 7. Save/create the hook. Netlify will display a unique URL that looks similar to `https://api.netlify.com/build_hooks/...`.
 8. Copy that entire URL. **Treat it like a secret**: anyone with the URL can trigger builds of that branch.
@@ -240,7 +259,7 @@ Environment-variable changes take effect after a build/deploy. Trigger one new p
 From then on the chain is:
 
 ```text
-07:17 UTC scheduled function
+Monday/Thursday 07:17 UTC scheduled function
         ↓
 POST to your Build Hook
         ↓
@@ -267,13 +286,13 @@ The full hidden answer is never sent to the browser before the puzzle is complet
 - **Guessed-card preview:** the server returns the image URL only for the card the player actually guessed; this does not expose the hidden card.
 - **Guess response:** only the guessed card and comparison clues are returned until a win or guess 20.
 
-This prevents casual source inspection from revealing the answer. As with any anonymous web puzzle, a determined person can still automate guesses against the endpoint; preventing that would require accounts, rate limiting, or a stateful service.
+This prevents casual source inspection from revealing the answer. As with any anonymous web puzzle, a determined person can still automate guesses against the endpoint; preventing unlimited new anonymous sessions or token replay entirely would require authenticated accounts and/or durable server-side session enforcement.
 
 ## Daily/archive stability
 
 A puzzle only selects from cards whose first eligible paper printing was released on or before that puzzle date. Consequently, a newly released future set does not enter old archive pools. Keep `DAILY_SECRET` unchanged after launch.
 
-A very rare Scryfall correction that adds a previously missing historical Oracle card could technically change an old deterministic pool. If permanent immutable archives become important, the next step would be storing finalized daily answers in a persistent service such as Netlify Blobs.
+Because the deterministic daily answer uses the size/order of the eligible pool, any backfilled eligible card (including one newly added with a past release date) could change an earlier daily answer. If permanent immutable archives become important, the next step would be storing finalized daily answers in a persistent service such as Netlify Blobs.
 
 ## Project structure
 

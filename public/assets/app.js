@@ -57,7 +57,7 @@ const state = {
   finished: false,
   won: false,
   statsRecorded: false,
-  practiceToken: null,
+  sessionToken: null,
   selectedCard: null,
   suggestions: [],
   activeSuggestion: -1,
@@ -68,7 +68,7 @@ const state = {
   busy: false
 };
 
-const STORAGE_PREFIX = 'manamatch:v2';
+const STORAGE_PREFIX = 'manamatch:v3';
 const STATUS_EMOJI = { exact: '🟩', partial: '🟨', miss: '⬛' };
 const COLOR_ORDER = ['W', 'U', 'B', 'R', 'G'];
 
@@ -113,18 +113,19 @@ function loadStats() {
   const current = storageGet('stats', null);
   if (current) return { ...statsDefaults(), ...current };
 
-  // v2 intentionally starts fresh puzzle-state storage because set-clue semantics
-  // changed, but daily performance statistics are safe to carry forward from v1.
-  try {
-    const legacyRaw = localStorage.getItem('manamatch:v1:stats');
-    if (legacyRaw) {
-      const legacy = JSON.parse(legacyRaw);
-      const migrated = { ...statsDefaults(), ...(legacy || {}) };
-      storageSet('stats', migrated);
-      return migrated;
+  // v3 starts fresh sessions so the server can verify guess history.
+  // Preserve local statistics from v2 (or v1 for older returning players).
+  for (const prefix of ['manamatch:v2', 'manamatch:v1']) {
+    try {
+      const legacyRaw = localStorage.getItem(`${prefix}:stats`);
+      if (legacyRaw) {
+        const migrated = { ...statsDefaults(), ...JSON.parse(legacyRaw) };
+        storageSet('stats', migrated);
+        return migrated;
+      }
+    } catch {
+      // Ignore malformed or blocked legacy storage.
     }
-  } catch {
-    // Ignore malformed or blocked legacy storage.
   }
 
   return statsDefaults();
@@ -244,7 +245,7 @@ function hideSuggestions() {
 
 function setBusy(busy) {
   state.busy = busy;
-  els.guessButton.disabled = busy || !state.selectedCard || state.finished;
+  els.guessButton.disabled = busy || !state.selectedCard || state.finished || !state.sessionToken;
   els.cardSearch.disabled = busy || state.finished;
   els.newPracticeButton.disabled = busy;
   els.loadArchiveButton.disabled = busy;
@@ -258,7 +259,7 @@ function serializeGame() {
     finished: state.finished,
     won: state.won,
     statsRecorded: state.statsRecorded,
-    practiceToken: state.practiceToken
+    sessionToken: state.sessionToken
   };
 }
 
@@ -273,7 +274,7 @@ function restoreGame(saved) {
   state.finished = Boolean(saved?.finished);
   state.won = Boolean(saved?.won);
   state.statsRecorded = Boolean(saved?.statsRecorded);
-  state.practiceToken = saved?.practiceToken || null;
+  state.sessionToken = saved?.sessionToken || null;
 }
 
 function clearCurrentGame() {
@@ -282,6 +283,7 @@ function clearCurrentGame() {
   state.finished = false;
   state.won = false;
   state.statsRecorded = false;
+  state.sessionToken = null;
   resetSelection();
 }
 
@@ -569,7 +571,7 @@ function renderGame() {
   renderSetTimeline();
   renderRows();
   renderAnswer();
-  const disabled = state.finished || state.busy;
+  const disabled = state.finished || state.busy || !state.sessionToken;
   els.cardSearch.disabled = disabled;
   els.guessButton.disabled = disabled || !state.selectedCard;
   els.inputHint.textContent = state.finished
@@ -610,7 +612,7 @@ function renderSuggestions() {
 function chooseSuggestion(card) {
   state.selectedCard = card;
   els.cardSearch.value = card.name;
-  els.guessButton.disabled = state.finished || state.busy;
+  els.guessButton.disabled = state.finished || state.busy || !state.sessionToken;
   hideSuggestions();
 }
 
@@ -694,17 +696,16 @@ async function submitGuess() {
 
   clearError();
   setBusy(true);
-  const attempt = state.rows.length + 1;
   try {
-    const payload = {
-      mode: state.mode,
-      date: state.mode === 'practice' ? undefined : state.date,
-      token: state.mode === 'practice' ? state.practiceToken : undefined,
-      cardId: state.selectedCard.id,
-      attempt
-    };
-    const result = await api('/api/guess', { method: 'POST', body: JSON.stringify(payload) });
-    state.rows.push(result);
+    const result = await api('/api/guess', {
+      method: 'POST',
+      body: JSON.stringify({ token: state.sessionToken, cardId: state.selectedCard.id })
+    });
+    // Store only the new authenticated token. Do not trust a browser-supplied
+    // attempt number and do not preserve stale per-guess tokens in the rows.
+    const { token, ...row } = result;
+    state.sessionToken = token;
+    state.rows.push(row);
     const guessedSetCode = result.guess?.setCode;
     state.finished = Boolean(result.finished);
     state.won = Boolean(result.won);
@@ -721,7 +722,24 @@ async function submitGuess() {
       els.cardSearch.focus();
     }
   } catch (error) {
-    showError(error.message);
+    if (error.code === 'BAD_SESSION' || error.code === 'SESSION_EXPIRED') {
+      // A secret rotation or stale saved token cannot be silently accepted.
+      // Start a fresh authenticated session instead of leaving the UI stuck.
+      try {
+        clearCurrentGame();
+        const fresh = await api('/api/game/start', {
+          method: 'POST',
+          body: JSON.stringify({ mode: state.mode, date: state.mode === 'practice' ? undefined : state.date })
+        });
+        state.sessionToken = fresh.token;
+        saveGame();
+        showError('Your previous game session expired and has been restarted. Your statistics were preserved.');
+      } catch (startError) {
+        showError(startError.message);
+      }
+    } else {
+      showError(error.message);
+    }
   } finally {
     setBusy(false);
     renderGame();
@@ -810,13 +828,36 @@ async function shareResult() {
   }
 }
 
+async function loadPuzzle(mode, date) {
+  state.mode = mode;
+  state.date = date;
+  clearCurrentGame();
+  const saved = storageGet(puzzleStorageKey(date), null);
+  if (saved && (saved.sessionToken || saved.finished)) {
+    restoreGame(saved);
+    resetSelection();
+    renderGame();
+    return;
+  }
+  setBusy(true);
+  try {
+    const data = await api('/api/game/start', {
+      method: 'POST',
+      body: JSON.stringify({ mode, date })
+    });
+    state.sessionToken = data.token;
+    saveGame();
+  } catch (error) {
+    showError(error.message);
+  } finally {
+    setBusy(false);
+    resetSelection();
+    renderGame();
+  }
+}
+
 async function loadDaily() {
-  state.mode = 'daily';
-  state.date = state.info.today;
-  restoreGame(storageGet(puzzleStorageKey(state.date), {}));
-  state.practiceToken = null;
-  resetSelection();
-  renderGame();
+  await loadPuzzle('daily', state.info.today);
 }
 
 async function loadArchive(date) {
@@ -824,13 +865,8 @@ async function loadArchive(date) {
     showError(`Choose a date from ${state.info.epoch} through ${state.info.today}.`);
     return;
   }
-  state.mode = 'archive';
-  state.date = date;
   storageSet('archive:lastDate', date);
-  restoreGame(storageGet(puzzleStorageKey(date), {}));
-  state.practiceToken = null;
-  resetSelection();
-  renderGame();
+  await loadPuzzle('archive', date);
 }
 
 async function startPractice({ forceNew = false } = {}) {
@@ -838,7 +874,7 @@ async function startPractice({ forceNew = false } = {}) {
   state.date = state.info.today;
   if (!forceNew) {
     const saved = storageGet(practiceStorageKey(), null);
-    if (saved?.practiceToken && !saved.finished) {
+    if (saved?.sessionToken && !saved.finished) {
       restoreGame(saved);
       resetSelection();
       renderGame();
@@ -849,8 +885,11 @@ async function startPractice({ forceNew = false } = {}) {
   clearCurrentGame();
   setBusy(true);
   try {
-    const data = await api('/api/practice/start', { method: 'POST', body: '{}' });
-    state.practiceToken = data.token;
+    const data = await api('/api/game/start', {
+      method: 'POST',
+      body: JSON.stringify({ mode: 'practice' })
+    });
+    state.sessionToken = data.token;
     saveGame();
   } catch (error) {
     showError(error.message);

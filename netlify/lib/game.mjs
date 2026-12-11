@@ -5,7 +5,6 @@ import {
   createDecipheriv,
   randomBytes,
   randomInt,
-  timingSafeEqual
 } from 'node:crypto';
 import cards, { CARD_DATA_UPDATED_AT } from '../../data/cards.mjs';
 
@@ -15,8 +14,19 @@ export const DEFAULT_TIME_ZONE = 'America/Chicago';
 export const GAME_EPOCH = process.env.GAME_EPOCH || DEFAULT_EPOCH;
 export const GAME_TIME_ZONE = process.env.GAME_TIME_ZONE || DEFAULT_TIME_ZONE;
 
-const RAW_SECRET = process.env.DAILY_SECRET || 'development-only-secret-change-before-production';
-const PRACTICE_KEY = createHash('sha256').update(`${RAW_SECRET}:practice-token:v1`).digest();
+const RAW_SECRET = process.env.DAILY_SECRET || '';
+const SESSION_KEY = createHash('sha256').update(`${RAW_SECRET}:game-session:v3`).digest();
+const MAX_SESSION_TOKEN_LENGTH = 6000;
+const SESSION_TTL_MS = 30 * 86400000;
+
+// Fail closed: never use a known development secret for a real puzzle.
+export function assertSecureSecret() {
+  if (Buffer.byteLength(RAW_SECRET, 'utf8') < 32 ||
+      /^(?:replace-with|development-only)/i.test(RAW_SECRET)) {
+    throw new GameError('The game is not configured. Set a strong DAILY_SECRET in Netlify.', 503, 'MISSING_SECRET');
+  }
+}
+
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const byId = new Map(cards.map((card) => [card.id, card]));
 const eligibleCache = new Map();
@@ -227,44 +237,124 @@ function b64urlDecode(text) {
   return Buffer.from(String(text || ''), 'base64url');
 }
 
-export function startPractice() {
-  const today = puzzleDateNow();
-  const pool = eligibleCardsThrough(today);
-  if (!pool.length) throw new GameError('No cards are available for practice.', 500, 'NO_CARDS');
-  const answer = pool[randomInt(pool.length)];
-  const payload = Buffer.from(JSON.stringify({ cardId: answer.id, createdAt: Date.now(), v: 1 }), 'utf8');
+// The session is authenticated AND encrypted. The client cannot change its guess
+// count or selected practice answer, but this stateless approach cannot stop a
+// visitor from replaying an old token or starting a new anonymous session.
+function sealGameSession(state) {
+  assertSecureSecret();
   const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', PRACTICE_KEY, iv);
+  const cipher = createCipheriv('aes-256-gcm', SESSION_KEY, iv);
+  const payload = Buffer.from(JSON.stringify(state), 'utf8');
   const ciphertext = Buffer.concat([cipher.update(payload), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return `${b64urlEncode(iv)}.${b64urlEncode(ciphertext)}.${b64urlEncode(tag)}`;
+  return [b64urlEncode(iv), b64urlEncode(ciphertext), b64urlEncode(cipher.getAuthTag())].join('.');
 }
 
-export function practiceAnswer(token) {
+export function openGameSession(token) {
+  assertSecureSecret();
+  if (typeof token !== 'string' || !token || token.length > MAX_SESSION_TOKEN_LENGTH) {
+    throw new GameError('Invalid or missing game session. Start a new game.', 400, 'BAD_SESSION');
+  }
   try {
-    const [ivPart, cipherPart, tagPart] = String(token || '').split('.');
-    if (!ivPart || !cipherPart || !tagPart) throw new Error('Malformed token');
-    const iv = b64urlDecode(ivPart);
-    const ciphertext = b64urlDecode(cipherPart);
-    const tag = b64urlDecode(tagPart);
-    if (iv.length !== 12 || tag.length !== 16) throw new Error('Malformed token');
-    const decipher = createDecipheriv('aes-256-gcm', PRACTICE_KEY, iv);
+    const parts = token.split('.');
+    if (parts.length !== 3) throw new Error('Malformed token');
+    const [iv, ciphertext, tag] = parts.map(b64urlDecode);
+    if (iv.length !== 12 || tag.length !== 16 || !ciphertext.length) throw new Error('Malformed token');
+    const decipher = createDecipheriv('aes-256-gcm', SESSION_KEY, iv);
     decipher.setAuthTag(tag);
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    const payload = JSON.parse(plaintext.toString('utf8'));
-    if (payload.v !== 1 || !payload.cardId || !Number.isFinite(payload.createdAt)) throw new Error('Bad payload');
-    if (Date.now() - payload.createdAt > 7 * 86400000) throw new GameError('This practice game has expired. Start a new one.', 400, 'PRACTICE_EXPIRED');
-    const answer = cardById(payload.cardId);
-    if (!answer) throw new Error('Unknown card');
-    return answer;
+    const payload = JSON.parse(Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8'));
+    if (payload.v !== 3 || !['daily', 'archive', 'practice'].includes(payload.mode) ||
+        !isIsoDate(payload.date) || !Number.isSafeInteger(payload.createdAt) ||
+        !Array.isArray(payload.guesses) || payload.guesses.length > MAX_GUESSES ||
+        payload.guesses.some((id) => typeof id !== 'string' || !byId.has(id)) ||
+        new Set(payload.guesses).size !== payload.guesses.length) throw new Error('Invalid session payload');
+    const age = Date.now() - payload.createdAt;
+    if (age < -300000 || age > SESSION_TTL_MS) {
+      throw new GameError('This game session has expired. Start a new game.', 400, 'SESSION_EXPIRED');
+    }
+    validatePuzzleDate(payload.date);
+    if (payload.mode === 'daily' && payload.date !== puzzleDateNow()) {
+      throw new GameError('Today’s puzzle has changed. Start today’s game.', 400, 'SESSION_EXPIRED');
+    }
+    if (typeof payload.answerId !== 'string' || !byId.has(payload.answerId)) {
+      throw new Error('Invalid answer binding');
+    }
+    return payload;
   } catch (error) {
     if (error instanceof GameError) throw error;
-    throw new GameError('Invalid practice game token. Start a new practice game.', 400, 'BAD_PRACTICE_TOKEN');
+    throw new GameError('Invalid game session. Start a new game.', 400, 'BAD_SESSION');
   }
 }
 
-export function safeSecretConfigured() {
-  return RAW_SECRET !== 'development-only-secret-change-before-production';
+export function answerForGameSession(session) {
+  // Every session is bound to its own encrypted answer ID at creation. This
+  // preserves an in-progress game if a Scryfall rebuild changes the card pool.
+  const card = cardById(session.answerId);
+  if (!card || card.releaseDate > session.date) {
+    throw new GameError('The card for this game session is no longer available.', 400, 'BAD_SESSION');
+  }
+  return card;
+}
+
+export function createGameSession(mode, date) {
+  assertSecureSecret();
+  if (!['daily', 'archive', 'practice'].includes(mode)) {
+    throw new GameError('Unknown game mode.', 400, 'BAD_MODE');
+  }
+  const today = puzzleDateNow();
+  const puzzleDate = mode === 'practice' ? today : validatePuzzleDate(date || today);
+  if (mode === 'daily' && puzzleDate !== today) {
+    throw new GameError('Use Archive for earlier dates.', 400, 'NOT_TODAY');
+  }
+  const pool = eligibleCardsThrough(puzzleDate);
+  if (!pool.length) throw new GameError('No eligible cards are available.', 500, 'NO_CARDS');
+  const session = {
+    v: 3, mode, date: puzzleDate,
+    guesses: [], createdAt: Date.now(),
+    answerId: mode === 'practice' ? pool[randomInt(pool.length)].id : dailyAnswer(puzzleDate).id
+  };
+  return {
+    token: sealGameSession(session),
+    mode,
+    date: mode === 'practice' ? null : puzzleDate,
+    puzzleNumber: mode === 'practice' ? null : puzzleNumber(puzzleDate),
+    maxGuesses: MAX_GUESSES
+  };
+}
+
+export function acceptGameGuess(token, cardId) {
+  const session = openGameSession(token);
+  if (session.guesses.length >= MAX_GUESSES) {
+    throw new GameError('No guesses remaining.', 400, 'GAME_FINISHED');
+  }
+  const card = cardById(cardId);
+  if (!card) throw new GameError('Please choose a valid card.', 400, 'UNKNOWN_CARD');
+  if (card.releaseDate > session.date) {
+    throw new GameError('That card had not been released for this puzzle.', 400, 'GUESS_AFTER_DATE');
+  }
+  if (session.guesses.includes(card.id)) {
+    throw new GameError('You already guessed that card.', 400, 'DUPLICATE_GUESS');
+  }
+  const answer = answerForGameSession(session);
+  if (session.guesses.includes(answer.id)) {
+    throw new GameError('This puzzle is already solved.', 400, 'GAME_FINISHED');
+  }
+  const guesses = [...session.guesses, card.id];
+  const attempt = guesses.length;
+  const won = card.id === answer.id;
+  const finished = won || attempt >= MAX_GUESSES;
+  return {
+    mode: session.mode,
+    date: session.mode === 'practice' ? null : session.date,
+    puzzleNumber: session.mode === 'practice' ? null : puzzleNumber(session.date),
+    token: finished ? null : sealGameSession({ ...session, guesses }),
+    attempt,
+    maxGuesses: MAX_GUESSES,
+    won,
+    finished,
+    guess: publicGuessCard(card),
+    clues: compareCards(card, answer),
+    ...(finished ? { answer: revealedCard(answer) } : {})
+  };
 }
 
 export function dataInfo() {

@@ -25,15 +25,15 @@ test('header includes WUBRG mana icons in order', () => {
   assert.ok(w >= 0 && w < u && u < b && b < r && r < g);
 });
 
-test('v2.7 uses versioned assets and revalidation', () => {
-  assert.match(html, /styles\.css\?v=2\.7\.0/);
-  assert.match(html, /app\.js\?v=2\.7\.0/);
+test('v2.8 uses versioned assets and revalidation', () => {
+  assert.match(html, /styles\.css\?v=2\.8\.0/);
+  assert.match(html, /app\.js\?v=2\.8\.0/);
   assert.doesNotMatch(toml, /max-age=31536000, immutable/);
   assert.match(toml, /max-age=3600, must-revalidate/);
 });
 
 test('README contains detailed build hook instructions and automatic icon explanation', () => {
-  assert.match(readme, /Build & deploy → Continuous deployment → Build hooks/);
+  assert.match(readme, /Developer settings → Continuous deployment → Build hooks/);
   assert.match(readme, /NETLIFY_BUILD_HOOK_URL/);
   assert.match(readme, /Do new set icons appear automatically\?/);
   assert.match(readme, /icon_svg_uri/);
@@ -67,4 +67,22 @@ test('d20 rolls after an accepted guess and respects reduced motion', async () =
   assert.match(styles, /\.remaining-die\.is-rolling/);
   assert.match(styles, /@keyframes d20-tumble/);
   assert.match(styles, /@media \(prefers-reduced-motion: reduce\)/);
+});
+
+
+test('CSP and anti-clickjacking headers are configured, twice-weekly refresh is preserved', () => {
+  assert.match(toml, /Content-Security-Policy/);
+  assert.match(toml, /frame-ancestors 'none'/);
+  assert.match(toml, /script-src 'self'/);
+  assert.match(toml, /X-Frame-Options = "DENY"/);
+  assert.match(toml, /Strict-Transport-Security/);
+  assert.match(toml, /schedule = "17 7 \* \* 1,4"/);
+});
+
+test('client submits authenticated session token, not client-selected attempt', () => {
+  assert.match(app, /state.sessionToken = token/);
+  assert.match(app, /mode: 'practice'/);
+  assert.doesNotMatch(app, /attempt: state.rows.length \+ 1/);
+  assert.match(app, /manamatch:v3/);
+  assert.match(app, /manamatch:v2/); // stats migration
 });
